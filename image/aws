@@ -1,0 +1,6 @@
+#!/usr/local/bin/python3
+"""`aws` inside the container: the AWS CLI from /opt/fraudops/lib. Credentials come from the runtime role."""
+import sys
+from awscli.clidriver import main
+
+sys.exit(main())

@@ -1,0 +1,234 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Fraud Ops Analyst demo (synthetic data only) - S3 world bucket, a scoped AgentCore Runtime for the
+  agent's tools, the "world engine" Lambda that releases each simulated day and starts the shift, and
+  EventBridge Scheduler schedules (disabled until you enable them). Deploy twice: first without
+  ImageUri/CodeKey (creates the bucket and roles), then with them. Use deploy.sh.
+
+Parameters:
+  ImageUri: { Type: String, Default: "", Description: "fraud-ops-runner image URI (empty on first deploy)" }
+  CodeKey: { Type: String, Default: "", Description: "S3 key of the world-engine Lambda zip in the bucket" }
+  EndpointUrl: { Type: String, Default: "https://bedrock.us-east-1.amazonaws.com/anthropic/v1" }
+  SessionRoleName: { Type: String, Default: ClaudeManagedAgentsSessionRole }
+  RuntimeName: { Type: String, Default: fraud_ops_runner, AllowedPattern: "[a-z][a-z0-9_]{0,47}" }
+  ShiftSchedule: { Type: String, Default: "cron(0 9 * * ? *)", Description: "When a shift starts. For filming try rate(1 hour)" }
+  DreamSchedule: { Type: String, Default: "cron(0 23 * * ? *)" }
+  ScheduleTimezone: { Type: String, Default: Asia/Kolkata }
+  SchedulesEnabled: { Type: String, Default: DISABLED, AllowedValues: [ENABLED, DISABLED] }
+
+Conditions:
+  HasImage: !Not [!Equals [!Ref ImageUri, ""]]
+  HasCode: !Not [!Equals [!Ref CodeKey, ""]]
+  HasBoth: !And [!Condition HasImage, !Condition HasCode]
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "fraud-ops-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 } }]
+      VersioningConfiguration: { Status: Enabled }
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  # Every command the agent runs gets these credentials. It can read the day's data and its feedback,
+  # and read/write its own cases. It cannot see the answer key (world/) or the control files.
+  RuntimeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: bedrock-agentcore.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref AWS::AccountId }
+              ArnLike: { aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*" }
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListOnlyItsFolders
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+                Condition:
+                  StringLike: { s3:prefix: ["inbox/*", "feedback/*", "cases/*", "inbox/", "feedback/", "cases/"] }
+              - Sid: ReadDataAndFeedback
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: [!Sub "${Bucket.Arn}/inbox/*", !Sub "${Bucket.Arn}/feedback/*"]
+              - Sid: ReadWriteCases
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${Bucket.Arn}/cases/*"
+              - Sid: NeverTheAnswerKey
+                Effect: Deny
+                Action: s3:*
+                Resource: [!Sub "${Bucket.Arn}/world/*", !Sub "${Bucket.Arn}/control/*"]
+              - Sid: PullTheImage
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer]
+                Resource: !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/fraud-ops-runner"
+              - Sid: SignInToEcr
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: ConnectToTheSession
+                Effect: Allow
+                Action: bedrock:CreateAnthropicSessionConnection
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*/anthropic-session/*"
+              - Sid: WriteTheRuntimesLog
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:DescribeLogStreams, logs:CreateLogStream, logs:PutLogEvents]
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*"
+                  - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${RuntimeName}-*:log-stream:*"
+              - Sid: FindTheLogGroup
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+
+  Runtime:
+    Type: AWS::BedrockAgentCore::Runtime
+    Condition: HasImage
+    Properties:
+      AgentRuntimeName: !Ref RuntimeName
+      Description: Fraud Ops Analyst tool runner (synthetic data demo)
+      AgentRuntimeArtifact: { ContainerConfiguration: { ContainerUri: !Ref ImageUri } }
+      RoleArn: !GetAtt RuntimeRole.Arn
+      NetworkConfiguration: { NetworkMode: PUBLIC }
+      ProtocolConfiguration: HTTP
+      LifecycleConfiguration: { IdleRuntimeSessionTimeout: 900 }
+      PlatformVersion: V2
+      EnvironmentVariables: { AWS_REGION: !Ref AWS::Region, AWS_DEFAULT_REGION: !Ref AWS::Region }
+
+  InvokeTheRuntime:
+    Type: AWS::IAM::RolePolicy
+    Condition: HasImage
+    Properties:
+      RoleName: !Ref SessionRoleName
+      PolicyName: !Sub "${RuntimeName}-invoke"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: bedrock-agentcore:InvokeAgentRuntime
+            Resource: [!GetAtt Runtime.AgentRuntimeArn, !Sub "${Runtime.AgentRuntimeArn}/runtime-endpoint/*"]
+          - Effect: Allow
+            Action: bedrock-agentcore:StopRuntimeSession
+            Resource: !GetAtt Runtime.AgentRuntimeArn
+
+  EngineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{ Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: world-engine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub "${Bucket.Arn}/*"
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: [bedrock:CreateAnthropicSession, bedrock:SendAnthropicSessionEvents]
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:project/*"
+              - Effect: Allow
+                Action: bedrock:CreateAnthropicSession
+                Resource: !Sub "arn:${AWS::Partition}:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${RuntimeName}-*"
+
+  Engine:
+    Type: AWS::Lambda::Function
+    Condition: HasBoth
+    Properties:
+      FunctionName: fraud-ops-world-engine
+      Runtime: python3.13
+      Handler: handler.handler
+      Timeout: 120
+      MemorySize: 512
+      Role: !GetAtt EngineRole.Arn
+      Code: { S3Bucket: !Ref Bucket, S3Key: !Ref CodeKey }
+      Environment: { Variables: { BUCKET: !Ref Bucket, ENDPOINT_URL: !Ref EndpointUrl } }
+
+  # Creating a session is not idempotent: never retry.
+  EngineInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Condition: HasBoth
+    Properties: { FunctionName: !Ref Engine, Qualifier: $LATEST, MaximumRetryAttempts: 0 }
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: HasBoth
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+      Policies:
+        - PolicyName: invoke-engine
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement: [{ Effect: Allow, Action: lambda:InvokeFunction, Resource: !GetAtt Engine.Arn }]
+
+  ShiftScheduleRes:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasBoth
+    Properties:
+      Name: fraud-ops-morning-shift
+      State: !Ref SchedulesEnabled
+      ScheduleExpression: !Ref ShiftSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt Engine.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"mode": "shift"}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+  DreamScheduleRes:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasBoth
+    Properties:
+      Name: fraud-ops-nightly-dream
+      State: !Ref SchedulesEnabled
+      ScheduleExpression: !Ref DreamSchedule
+      ScheduleExpressionTimezone: !Ref ScheduleTimezone
+      FlexibleTimeWindow: { Mode: "OFF" }
+      Target:
+        Arn: !GetAtt Engine.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{"mode": "dream"}'
+        RetryPolicy: { MaximumRetryAttempts: 0 }
+
+Outputs:
+  Bucket: { Value: !Ref Bucket }
+  RuntimeRoleArn: { Value: !GetAtt RuntimeRole.Arn }
+  RuntimeArn: { Condition: HasImage, Value: !GetAtt Runtime.AgentRuntimeArn }
+  EngineFunction: { Condition: HasBoth, Value: !Ref Engine }

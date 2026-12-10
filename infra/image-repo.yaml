@@ -1,0 +1,11 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Fraud Ops demo - image repository for the tool runner (synthetic-data demo).
+Resources:
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: fraud-ops-runner
+      ImageScanningConfiguration: { ScanOnPush: true }
+      EmptyOnDelete: true
+Outputs:
+  RepositoryUri: { Value: !GetAtt Repository.RepositoryUri }
